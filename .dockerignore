@@ -1,0 +1,5 @@
+# A imagem só leva o serviço de CRECI: ignora tudo e libera o necessário.
+*
+!creci.py
+!servico_creci.py
+!requirements-creci.txt

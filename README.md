@@ -7,6 +7,9 @@ O script abre a página no [Camoufox](https://github.com/daijro/camoufox), resol
 [hcaptcha-challenger](https://github.com/QIN2DIM/hcaptcha-challenger), que usa o Gemini, e faz a consulta
 de dentro do navegador.
 
+O projeto também consulta corretores de imóveis no CRECISP pelo número do CRECI; veja
+[Consulta de CRECI](#consulta-de-creci-crecisp).
+
 ## Requisitos
 
 - [uv](https://docs.astral.sh/uv/), que instala o Python e as dependências.
@@ -74,6 +77,8 @@ ele.
 | `GEMINI_API_KEY` | Sim | Chave da API do Gemini. Para ficar no plano gratuito, crie num projeto sem cobrança ativada. |
 | `SENHA_ACESSO` | Quando a senha não vai no comando | Código do processo, que o site chama de "senha de acesso". A senha passada no comando tem prioridade. |
 | `HEADLESS` | Não | `true` roda sem abrir a janela do navegador. O padrão é `false`. |
+| `CRECI` | Não | CRECIs que o `consulta_creci.py` consulta quando nenhum vai no comando, separados por vírgula. |
+| `TENTATIVAS` | Não | Tentativas por CRECI nos erros passageiros, no `consulta_creci.py`. O padrão é `3`. |
 | `GEMINI_MODELOS` | Não | Modelos do Gemini em ordem de preferência, separados por vírgula. O padrão é `gemini-3.8-flash,gemini-3.1-flash-lite`: o primeiro resolve os desafios e o seguinte entra quando o anterior falha (por exemplo, erro 503 de alta demanda) ou não responde em 60 s. Os `gemini-2.5-*`, padrão do hcaptcha-challenger, não aceitam mais chaves novas, e um modelo Pro, como o `gemini-3.1-pro-preview`, exige cobrança ativada no projeto. |
 
 O hcaptcha-challenger aceita outras opções no `.env`, como tempos de espera e o modelo de cada tarefa
@@ -108,13 +113,184 @@ os modelos do Gemini. Assim um modelo indisponível aparece logo, e não no meio
 
    O servidor confere o token do hCaptcha. Sem um token válido, a consulta é recusada.
 
+## Consulta de CRECI (CRECISP)
+
+O `consulta_creci.py` consulta corretores de imóveis na
+[Busca por Corretores](https://www.crecisp.gov.br/cidadao/buscaporcorretores) do CRECISP pelo número do CRECI.
+Não usa o Gemini: o site tem um reCAPTCHA Enterprise invisível, sem desafio de imagem, que o Camoufox passa
+sozinho.
+
+```bash
+uv run consulta_creci.py 055771-F                   # um CRECI
+uv run consulta_creci.py 229701-F 181622 055771     # vários na mesma execução
+uv run consulta_creci.py                            # usa o CRECI do .env
+```
+
+- O CRECI vai com ou sem o `-F` e sem os zeros à esquerda (`55771` vira `055771-F`). A busca só tem corretores
+  pessoa física, então um CRECI `-J` é recusado.
+- `--headless` e `--no-headless` funcionam como no outro script e também seguem o `HEADLESS` do `.env`.
+- `--tentativas N` define quantas vezes cada CRECI é tentado nos erros passageiros (padrão: `TENTATIVAS` do
+  `.env`, ou 3). Veja [Novas tentativas](#novas-tentativas).
+
+O retorno tem nome, situação (ativo ou inativo), data de inscrição, data de afastamento, foto e site. Cada
+consulta fica em `saida/creci/<creci>_<data-hora>.json`, sempre com as mesmas chaves:
+
+```json
+{
+  "creci": "181622-F",
+  "encontrado": true,
+  "nome": "JOÃO BATISTA PALHARINI",
+  "situacao": "Inativo",
+  "data_inscricao": "16/10/2017",
+  "data_afastamento": "17/10/2023",
+  "foto": null,
+  "site": null
+}
+```
+
+- Um campo que o corretor não tem vem como `null`: a data de afastamento só existe para inativo, a foto e o
+  site só para quem cadastrou. As datas ficam no formato do site, `dd/mm/aaaa`.
+- `foto` é a URL da imagem no servidor do CRECISP.
+- Um CRECI não encontrado gera só `{"creci": "...", "encontrado": false}`.
+- E-mails, telefones e endereços ficam de fora. O CRECISP só os mostra depois de um reCAPTCHA de imagem.
+
+O terminal mostra os mesmos campos numa tabela, comparada com a consulta anterior do mesmo CRECI, como no
+outro script. Com vários CRECIs, o script espera 5 s entre um e outro.
+
+Códigos de saída: `0` todos encontrados, `1` erro em algum CRECI ou no navegador, `2` argumento inválido,
+`3` algum CRECI não encontrado, `130` consulta interrompida. Um erro num CRECI, que sobra depois das novas
+tentativas, não impede os seguintes.
+
+### Novas tentativas
+
+A CLI e o serviço tentam de novo, sozinhos, quando a falha é passageira:
+- o site recusou a busca e voltou ao formulário (nota baixa no reCAPTCHA);
+- a página de detalhes veio sem os dados (sessão da busca perdida);
+- o site demorou a responder ou houve falha de rede;
+- o navegador caiu.
+
+São 3 tentativas no total, com 5 s de espera antes da segunda e 15 s antes da terceira. Cada nova tentativa
+faz a busca do zero; no serviço, ela usa também um contexto novo do navegador, com outra identidade. Cada
+falha aparece como aviso (no terminal ou no log do serviço), com o motivo.
+
+Não são repetidos: CRECI inválido, CRECI não encontrado (que não é erro) e página sem nome ou situação, sinal
+de que o site mudou. Também não há nova tentativa quando você fecha a janela ou aperta Ctrl+C na CLI.
+
+No serviço, uma tentativa que passa de `TEMPO_MAXIMO_TENTATIVA` (45 s) é cortada, e o navegador é aberto de
+novo. Isso cobre a queda do driver do Playwright, que deixa a chamada parada sem dar erro. Todas as tentativas
+cabem dentro do `TEMPO_MAXIMO_CONSULTA`; passou dele, a resposta é `504`.
+
+Como funciona: o script abre a página de busca, espera o script do reCAPTCHA carregar, digita o número e
+clica no botão da própria página, que gera o token e envia o formulário. O site redireciona para a lista de
+resultados. Com a sessão aberta pela busca, o script baixa com `fetch`, de dentro da página, os detalhes do
+corretor (`/cidadao/corretordetalhes`). Sem essa sessão, o site manda os detalhes de volta para a busca.
+
+## Serviço HTTP e Docker (CRECI)
+
+O `servico_creci.py` oferece a mesma consulta como serviço HTTP: recebe o CRECI e devolve o JSON acima. Ele
+mantém um navegador aberto e faz uma consulta por vez, com pelo menos 5 s entre elas; quem chega enquanto
+outra consulta roda espera na fila. Cada consulta leva uns 4 s.
+
+| Rota | Resposta |
+|---|---|
+| `GET /creci/{numero}` | `200` com os dados; `404` com `{"creci": ..., "encontrado": false}` |
+| `GET /saude` | `200` com `{"status": "ok", ...}`, sem consultar o site (para health check) |
+
+Erros vêm como `{"erro": "mensagem"}`, com estes códigos:
+- `400`: CRECI inválido.
+- `401`: token ausente ou errado.
+- `502`: o site recusou a busca ou mudou.
+- `503`: fila cheia.
+- `504`: passou do tempo máximo.
+
+```bash
+uv run servico_creci.py                                    # local, porta 8080
+curl -H "Authorization: Bearer $TOKEN_API" localhost:8080/creci/055771-F
+```
+
+Configuração por variáveis de ambiente (o serviço não lê o `.env`; localmente, use
+`uv run --env-file .env servico_creci.py`):
+
+| Variável | Padrão | Para que serve |
+|---|---|---|
+| `TOKEN_API` | vazio | Com valor, `/creci` exige `Authorization: Bearer <TOKEN_API>`. Vazio, aceita qualquer um: defina sempre que o serviço estiver exposto. |
+| `PORT` | `8080` | Porta HTTP. |
+| `PAUSA_ENTRE_CONSULTAS` | `5` | Segundos mínimos entre uma consulta e a seguinte. |
+| `TEMPO_MAXIMO_CONSULTA` | `120` | Segundos até responder `504`, contando a espera na fila e as novas tentativas. |
+| `TENTATIVAS` | `3` | Tentativas por consulta nos erros passageiros; `1` desliga as novas tentativas. |
+| `TEMPO_MAXIMO_TENTATIVA` | `45` | Segundos até cortar uma tentativa travada e reabrir o navegador. |
+| `FILA_MAXIMA` | `10` | Consultas em andamento ou na fila; acima disso, `503`. |
+| `HEADLESS` | `true` | `false` abre a janela do navegador (só para acompanhar localmente). |
+
+### Imagem Docker
+
+A imagem leva só o serviço de CRECI: `creci.py`, `servico_creci.py`, as dependências deles
+(`requirements-creci.txt`) e o navegador do Camoufox. Ela tem cerca de 710 MB compactada no registry e
+2,5 GB descompactada. O navegador vem com as fontes de Windows, macOS e Linux, que somam uns 2 GB, e a imagem
+só guarda as do Linux (880 MB). Cortar mais fontes faria o navegador declarar fontes que não tem, o que pode
+baixar a nota no reCAPTCHA.
+
+```bash
+docker build -t consulta-creci .                                        # arquitetura da máquina
+docker buildx build --platform linux/amd64 -t consulta-creci .          # para servidores x86_64, a partir de um Mac M
+docker run --rm -p 8080:8080 --shm-size=1g -e TOKEN_API=troque-isto consulta-creci
+```
+
+- `--shm-size=1g`: o Firefox usa memória compartilhada, e os 64 MB padrão do Docker podem derrubar o navegador.
+- Com o navegador aberto, o container usa cerca de 480 MB de RAM. Reserve 768 MB a 1,5 GB.
+- A imagem roda como usuário sem privilégios (uid 10001) e tem `HEALTHCHECK` em `/saude`.
+- Depois de mudar dependências no `pyproject.toml`, regenere o `requirements-creci.txt` com os comandos do
+  topo do `requirements-creci.in`.
+
+### Magalu Cloud
+
+Pela documentação da Magalu Cloud, os containers rodam no Kubernetes gerenciado ou em máquinas virtuais.
+Ainda não há serviço de container sem servidor, e o registry fica em
+`container-registry.br-se1.magalu.cloud` (ou `br-ne1`). Os comandos abaixo seguem essa documentação, mas não
+foram testados numa conta real.
+
+1. Crie o registry e pegue as credenciais com a [CLI `mgc`](https://docs.magalu.cloud/docs/devops-tools/cli-mgc/commands-reference/container-registry/help):
+
+   ```bash
+   mgc container-registry registries create --name <registro>
+   mgc container-registry credentials get          # devolve usuário e senha
+   docker login container-registry.br-se1.magalu.cloud -u <usuário>
+   ```
+
+2. Gere a imagem para x86_64 e envie:
+
+   ```bash
+   docker buildx build --platform linux/amd64 \
+     -t container-registry.br-se1.magalu.cloud/<registro>/consulta-creci:1.0.0 --push .
+   ```
+
+3. Rode de um destes jeitos:
+   - **Kubernetes:** o `deploy/kubernetes.yaml` traz o Deployment e o Service, com health check, memória e
+     `/dev/shm` já configurados. Os comandos para criar os segredos estão no topo do arquivo.
+   - **Máquina virtual com Docker:**
+
+     ```bash
+     docker run -d --name consulta-creci --restart unless-stopped -p 8080:8080 --shm-size=1g \
+       -e TOKEN_API=<token> container-registry.br-se1.magalu.cloud/<registro>/consulta-creci:1.0.0
+     ```
+
+Cada réplica tem o próprio navegador e a própria fila. Mais réplicas atendem mais consultas, mas multiplicam
+o ritmo de acessos ao CRECISP. Vindo de um IP de datacenter, o reCAPTCHA pode dar nota mais baixa que numa
+conexão residencial. Se aparecerem muitos `502` com "o site recusou a busca", aumente
+`PAUSA_ENTRE_CONSULTAS`.
+
 ## Arquivos
 
 | Caminho | Conteúdo |
 |---|---|
-| `consulta_nacionalidade.py` | O script |
+| `consulta_nacionalidade.py` | Consulta do processo de nacionalidade (IRN) |
+| `consulta_creci.py` | Consulta de CRECI (CRECISP) |
+| `creci.py` | Núcleo da consulta de CRECI, usado pela CLI e pelo serviço |
+| `servico_creci.py` | Serviço HTTP de consulta de CRECI |
+| `Dockerfile`, `.dockerignore`, `requirements-creci.in`, `requirements-creci.txt` | Imagem Docker do serviço de CRECI |
+| `deploy/kubernetes.yaml` | Deployment e Service para o Kubernetes da Magalu Cloud |
 | `.env` | Configuração: chave do Gemini, senha de acesso e opções (fora do Git) |
-| `saida/` | Histórico das consultas em JSON; a mais recente de cada senha é a base do comparativo (fora do Git) |
+| `saida/` | Histórico das consultas em JSON; a mais recente de cada senha (ou de cada CRECI, em `saida/creci/`) é a base do comparativo (fora do Git) |
 | `tmp/` | Perfil do navegador e registros do hcaptcha-challenger (fora do Git) |
 
 ## Problemas comuns
@@ -131,6 +307,8 @@ os modelos do Gemini. Assim um modelo indisponível aparece logo, e não no meio
 | `o hCaptcha não foi resolvido` | Rode de novo. Se continuar, rode sem `--headless` para acompanhar o desafio e confira a cota da API do Gemini. |
 | `Erro no navegador: ... Timeout ...` | A página ou o hCaptcha não carregou a tempo. Confira se o site está no ar e rode de novo. |
 | `... o site mudou` | O IRN alterou a página, e o script precisa de ajuste. |
+| `o site recusou a busca e voltou ao formulário` | No CRECI: o reCAPTCHA deu nota baixa ao navegador. Espere alguns minutos e rode de novo, de preferência sem `--headless`. |
+| `a página de detalhes veio sem os dados` | No CRECI: o CRECISP alterou a página, e o script precisa de ajuste. |
 | Resumo incompleto no terminal | Veja o JSON em `saida/`, que traz a resposta completa do site. |
 
 ## Uso responsável

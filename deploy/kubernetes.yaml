@@ -1,0 +1,91 @@
+# Serviço de consulta de CRECI no Kubernetes da Magalu Cloud.
+#
+# Antes de aplicar (passo a passo no README, seção "Serviço HTTP e Docker"):
+#   1. Troque <registro> na imagem pelo nome do seu Container Registry e ajuste a tag.
+#   2. Crie os dois segredos:
+#        kubectl create secret generic consulta-creci --from-literal=token-api="$(openssl rand -hex 32)"
+#        kubectl create secret docker-registry magalu-registry \
+#          --docker-server=container-registry.br-se1.magalu.cloud \
+#          --docker-username=<usuário> --docker-password=<senha>
+#   3. kubectl apply -f deploy/kubernetes.yaml
+#
+# O Service é interno (ClusterIP). Para expor fora do cluster, use um Ingress
+# ou mude o tipo para LoadBalancer, sempre com TOKEN_API definido.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consulta-creci
+  labels:
+    app: consulta-creci
+spec:
+  # Cada réplica tem o próprio navegador e a própria fila. Mais réplicas
+  # consultam em paralelo, mas multiplicam o ritmo de acessos ao CRECISP.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: consulta-creci
+  template:
+    metadata:
+      labels:
+        app: consulta-creci
+    spec:
+      imagePullSecrets:
+        - name: magalu-registry
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: consulta-creci
+          image: container-registry.br-se1.magalu.cloud/<registro>/consulta-creci:1.0.0
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: TOKEN_API
+              valueFrom:
+                secretKeyRef:
+                  name: consulta-creci
+                  key: token-api
+          # Medido no teste: cerca de 480 MiB com o navegador aberto.
+          resources:
+            requests:
+              cpu: 250m
+              memory: 768Mi
+            limits:
+              memory: 1536Mi
+          # O navegador abre antes de o serviço aceitar conexões.
+          startupProbe:
+            httpGet:
+              path: /saude
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /saude
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        # O Firefox usa memória compartilhada; os 64 MiB padrão do container
+        # podem derrubar o navegador.
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: consulta-creci
+spec:
+  selector:
+    app: consulta-creci
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

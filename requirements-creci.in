@@ -1,0 +1,7 @@
+# Dependências da imagem Docker do serviço de CRECI (só o necessário).
+# O requirements-creci.txt sai deste arquivo, com as versões do uv.lock:
+#   uv export --no-hashes --no-header --no-emit-project -o /tmp/restricoes.txt
+#   uv pip compile requirements-creci.in -c /tmp/restricoes.txt --universal -o requirements-creci.txt
+camoufox
+starlette
+uvicorn
